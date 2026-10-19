@@ -106,8 +106,19 @@ def gate_up_projection_lhs_rhs_swap(
     weight_base_idx = div_ceil(H, tiles.HTile) % num_allocated_w_tile if "up" in op_name else 0
 
     # Allocate PSUM buffers to store output
+    # Pack all I tiles of this projection into one PSUM bank (column offset i*T).
+    _packed_pack = (div_ceil(I, I0) * T <= dims._psum_fmax) and not params.use_tkg_gate_up_proj_column_tiling
+    if _packed_pack:
+        _packed_bank = 1 if is_up_proj else 0
+        _packed_psum = nl.ndarray(
+            shape=(dims._pmax, dims._psum_fmax),
+            dtype=nl.float32,
+            name=f"{op_name}_{sbm.get_name_prefix()}_psum_packed",
+            buffer=nl.psum,
+            address=None if sbm.is_auto_alloc() else (0, _packed_bank * dims._psum_fmax * 4),
+        )
     result_psums = []
-    for i_tile in TiledRange(I, I0):
+    for i_tile in TiledRange(I, I0) if not _packed_pack else []:
         psum_idx = (i_tile.index + tiles.up_psum_base_bank) % dims._psum_bmax if is_up_proj else i_tile.index
         result_psum = nl.ndarray(
             shape=(dims._pmax, dims._psum_fmax),
@@ -143,7 +154,9 @@ def gate_up_projection_lhs_rhs_swap(
         for h1_tile in TiledRange(hidden_tiles.size, H0):
             for i_tile in TiledRange(I, I0):
                 nisa.nc_matmul(
-                    result_psums[i_tile.index][0 : i_tile.size, 0:T],
+                    _packed_psum[0 : i_tile.size, nl.ds(i_tile.index * T, T)]
+                    if _packed_pack
+                    else result_psums[i_tile.index][0 : i_tile.size, 0:T],
                     weight_sb_tile_slice.select(dim=1, index=h1_tile.index).slice(
                         dim=1, start=i_tile.start_offset, end=i_tile.end_offset
                     ),
@@ -160,6 +173,7 @@ def gate_up_projection_lhs_rhs_swap(
         I=I,
         dims=dims,
         params=params,
+        packed_psum=_packed_psum if _packed_pack else None,
     )
 
 
@@ -172,8 +186,12 @@ def _copy_psums_to_output(
     I: int,
     dims: MLPTKGConstantsDimensionSizes,
     params: MLPParameters,
+    packed_psum: nl.NkiTensor | None = None,
 ):
-    """Copy one projection's PSUM tiles to output_tile, applying the optional dequant scale, then add the bias."""
+    """Copy one projection's PSUM tiles to output_tile, applying the optional dequant scale, then add the bias.
+
+    If packed_psum is given, I tile i lives in its columns [i*T, (i+1)*T) and psums is ignored.
+    """
     T = dims.T
     I0 = dims.I0
     for i_tile in TiledRange(I, I0):
@@ -193,7 +211,9 @@ def _copy_psums_to_output(
         interleave_copy(
             index=i_tile.index,
             dst=output_tile_view,
-            src=psums[i_tile.index][0 : i_tile.size, 0:T],
+            src=packed_psum[0 : i_tile.size, nl.ds(i_tile.index * T, T)]
+            if packed_psum is not None
+            else psums[i_tile.index][0 : i_tile.size, 0:T],
             scale=dequant_tile_view,
             bias=None,
         )
@@ -481,11 +501,15 @@ def run_gate_up_projection_lhs_rhs_swap(
         # Auto-alloc pins HTile at its minimum; size the fused tile by bytes per partition, in balanced H tiles,
         # and re-tile only when that at least halves the number of DMAs
         h1_cap = _FUSED_GATE_UP_TILE_BYTES // (2 * dims.I * sizeinbytes(w_tile_dtype))
-        if h1_cap >= 2 * HTile_h1:
+        retile = h1_cap >= 2 * HTile_h1
+        if retile:
             HTile_h1 = div_ceil(dims.H1_shard, div_ceil(dims.H1_shard, h1_cap))
+        # One fused tile holds both gate and up: hold every fused H tile, not the split path's 2x ring
+        num_fused_w_tile = min(tiles.num_allocated_w_tile, max(2, div_ceil(dims.H1_shard, HTile_h1)))
+        if retile or num_fused_w_tile != tiles.num_allocated_w_tile:
             tiles = MLPTKGConstantsGateUpTileCounts(
                 HTile=HTile_h1 * dims.H0,
-                num_allocated_w_tile=tiles.num_allocated_w_tile,
+                num_allocated_w_tile=num_fused_w_tile,
                 last_accessed_addr=tiles.last_accessed_addr,
                 up_psum_base_bank=tiles.up_psum_base_bank,
                 I_shard_size=tiles.I_shard_size,
