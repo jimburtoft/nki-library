@@ -161,6 +161,7 @@ def qkv_tkg_sb2sb_wrapper_kernel(
     lora_v_A: Optional[nl.NkiTensor] = None,
     lora_qkv_B: Optional[nl.NkiTensor] = None,
     adapter_ids: Optional[nl.NkiTensor] = None,
+    output_d_major: bool = False,  # noqa: ARG001
 ) -> nl.NkiTensor:
     hidden = input
     qkv_w = fused_qkv_weights

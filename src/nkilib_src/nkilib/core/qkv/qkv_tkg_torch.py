@@ -57,6 +57,7 @@ def qkv_tkg_torch_ref(
     lora_v_A: torch.Tensor | None = None,
     lora_qkv_B: torch.Tensor | None = None,
     adapter_ids: torch.Tensor | None = None,
+    output_d_major: bool = False,  # noqa: ARG001 — SBUF layout only; accepted for signature parity with kernel
 ) -> dict[str, torch.Tensor]:
     """
     PyTorch reference implementation for qkv_tkg kernel.
@@ -114,6 +115,8 @@ def qkv_tkg_torch_ref(
         adapter_ids (torch.Tensor, optional): Adapter slot per token, [B * S, 1]. Each token t
             adds norm(hidden)[t] @ {q,k,v}_A[a_t] @ qkv_B[a_t] at its q/k/v columns. LoRA with
             MX quantization raises ValueError.
+        output_d_major (bool): SBUF layout of the kernel output at B*S == 1; the reference
+            output is the same either way. Default: False.
 
     Returns:
         Dict[str, torch.Tensor]: Dictionary with the following keys:

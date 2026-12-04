@@ -127,6 +127,7 @@ def qkv_torch_ref(
     lora_qkv_B: torch.Tensor | None = None,
     adapter_ids: torch.Tensor | None = None,
     head_split_kv_cache: bool = False,
+    output_d_major: bool = False,  # noqa: ARG001 — SBUF layout only; accepted for signature parity with kernel
 ) -> dict[str, torch.Tensor]:
     """Torch reference matching the qkv() kernel entry signature.
 
@@ -190,6 +191,7 @@ def qkv_torch_ref(
             model the head-major block cache store, so it must be False. Default: False.
         store_output_in_sbuf (bool): Hardware-only, ignored. Default: False.
         sbm: Hardware-only, ignored.
+        output_d_major (bool): SBUF layout only (qkv_tkg at B*S == 1), ignored. Default: False.
         use_auto_allocation (bool): Hardware-only, ignored. Default: False.
         load_input_with_DMA_transpose (bool): Hardware-only, ignored. Default: True.
         is_h_dim_4h_transposed (bool): Whether input H-dim is pre-transposed by 4 (MX only). Default: False.

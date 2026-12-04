@@ -133,6 +133,8 @@ def qkv(
     adapter_ids: nl.NkiTensor | None = None,
     # --- Block KV Cache Related. Appended last so existing positional arguments keep their positions.
     head_split_kv_cache: bool = False,
+    # --- d-major SBUF output for B*S == 1 (qkv_tkg only; see qkv_tkg output_d_major)
+    output_d_major: bool = False,
 ) -> nl.NkiTensor:
     """
     QKV (Query, Key, Value) projection kernel with multiple (optional) fused operations.
@@ -316,6 +318,9 @@ def qkv(
             See qkv_cte and qkv_tkg for the configurations each path supports with LoRA.
         adapter_ids (nl.NkiTensor, optional): Adapter slot id per token, shape [tokens, 1] (qkv_tkg requires tokens == B*S), int32 expected. qkv_cte reads only adapter_ids[0].
             The id selects the slot index.
+        output_d_major (bool, default=False): Request the qkv_tkg d-major SBUF output [128, I // 128] at B*S == 1
+            (weight-stationary projection). Ignored by qkv_cte and by qkv_tkg when its preconditions are not met;
+            callers detect the layout from the returned shape.
 
     Returns:
     --------
@@ -483,6 +488,7 @@ def qkv(
             lora_v_A=lora_v_A,
             lora_qkv_B=lora_qkv_B,
             adapter_ids=adapter_ids,
+            output_d_major=output_d_major,
         )
 
     return output
