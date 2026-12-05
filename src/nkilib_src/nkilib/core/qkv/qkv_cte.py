@@ -5220,6 +5220,19 @@ def _multi_buffering_degree_for_seqlen(
     sbuf_tile_space_pre_buffering = _get_sbuf_space_taken_by_tensors_about_to_be_multi_buffered(
         cfg=cfg, dims=dims, sbm=sbm, qkv_in_scale=qkv_in_scale
     )
+    # Packed FP8 KV write scratch (per S tile, live with output_sb): the scaled K copy
+    # [pmax, kv_dim] bf16, the paired transpose buffer [pmax, num_kv_heads * 2 * pmax] fp8,
+    # the packed rows [pmax, kv_dim] bf16, the clamped V [pmax, kv_dim] fp8 and five
+    # [pmax, 1] index / scale columns. They were not budgeted, so at H=5120 with five KV
+    # heads per rank the weight buffers took the space and the kernel overflowed SBUF.
+    if cfg.use_block_kv and cfg.fp8_packed:
+        sbuf_tile_space_non_buffered += (
+            dims.kv_dim * sizeinbytes(cfg.compute_mm_dtype)
+            + dims.num_kv_heads * 2 * nl.tile_size.pmax * sizeinbytes(cfg.kv_dtype)
+            + dims.kv_dim * sizeinbytes(nl.bfloat16)
+            + dims.kv_dim * sizeinbytes(cfg.kv_dtype)
+            + 5 * sizeinbytes(nl.int32)
+        )
 
     # ------------------------------- Size The Weight Buffers --------------------------------------#
     #     Weight buffers are pure prefetch depth: they are indexed `i_weight_load % num_weight_buffers`,
@@ -5274,6 +5287,20 @@ def _multi_buffering_degree_for_seqlen(
     effective_num_weight_buffers = max(
         1, min(dims.NUM_WEIGHT_BUFFERS_DEFAULT, sbuf_space_left_for_weights // single_weight_buf_space)
     )
+    # The packed FP8 K write also needs compiler scratch that the lookahead above does not
+    # model (measured 213,076 B/partition at H=5120, I=2560, five KV heads, against 212,984
+    # available with four weight buffers: NCC_IBIR229). Weight buffers are prefetch depth only,
+    # so keep one in reserve on this path when the budget is within one buffer of the limit.
+    if (
+        cfg.use_block_kv
+        and cfg.fp8_packed
+        and effective_num_weight_buffers > 1
+        and sbuf_tile_space_without_weights
+        + s_multi_buffer_degree * sbuf_tile_space_pre_buffering
+        + (effective_num_weight_buffers + 1) * single_weight_buf_space
+        > cfg.total_available_sbuf_space_to_this_kernel
+    ):
+        effective_num_weight_buffers -= 1
     sbuf_tile_space_non_buffered = (
         sbuf_tile_space_without_weights + effective_num_weight_buffers * single_weight_buf_space
     )
