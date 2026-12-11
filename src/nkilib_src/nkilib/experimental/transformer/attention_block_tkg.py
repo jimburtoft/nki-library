@@ -84,6 +84,10 @@ from .attention_block_tkg_sharding import (
 )
 
 
+# Q/K RMSNorm (pre/post RoPE) supports d_head < 128 (partition dim = d_head). Callers check this flag.
+SUPPORTS_QK_NORM_SMALL_D_HEAD = True
+
+
 # TODO(NKI-699): Refactor API to use configuration dataclasses for better clarity
 # Note: Using keyword-only args (via *) to avoid breaking callers when adding/reordering
 # parameters, and to improve readability given the large number of arguments.
@@ -2202,31 +2206,36 @@ def _rms_norm_inplace(
         sbm: SBUF memory manager
     """
     p_dim, total_free = x.shape
-    kernel_assert(p_dim == nl.tile_size.pmax, f"partition dim must be {nl.tile_size.pmax}, got {p_dim}")
+    # d_head <= pmax keeps d_head in the partition dim (n_d_tiles == 1, p_dim == d_head, e.g. 64);
+    # d_head > pmax tiles it into n_d_tiles full pmax-partition tiles.
+    if n_d_tiles > 1:
+        kernel_assert(p_dim == nl.tile_size.pmax, f"d-tiled partition dim must be {nl.tile_size.pmax}, got {p_dim}")
+    kernel_assert(p_dim <= nl.tile_size.pmax, f"partition dim must be <= {nl.tile_size.pmax}, got {p_dim}")
 
-    d_head = n_d_tiles * nl.tile_size.pmax
+    d_head = n_d_tiles * p_dim
     BnS = total_free // n_d_tiles
 
-    # Setup constants
-    ones_sb = sbm.alloc_stack((nl.tile_size.pmax, nl.tile_size.pmax), dtype=nl.float32, buffer=nl.sbuf)
+    # Setup constants. The all-ones [p_dim, p_dim] stationary sums x^2 over the p_dim partitions and
+    # broadcasts the sum back to every partition.
+    ones_sb = sbm.alloc_stack((p_dim, p_dim), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(ones_sb, 1.0)
-    eps_sb = sbm.alloc_stack((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
+    eps_sb = sbm.alloc_stack((p_dim, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(eps_sb, eps)
 
     fmax = nl.tile_size.gemm_moving_fmax
 
     # Compute x^2 in fp32 (elementwise, no cross-position/tile dependency, so done in one shot
-    # over the full [pmax, n_d_tiles * BnS] input).
-    x_squared = sbm.alloc_stack((nl.tile_size.pmax, total_free), dtype=nl.float32, buffer=nl.sbuf)
+    # over the full [p_dim, n_d_tiles * BnS] input).
+    x_squared = sbm.alloc_stack((p_dim, total_free), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_tensor(x_squared, x, x, nl.multiply)
 
-    rsqrt_sb = sbm.alloc_stack((nl.tile_size.pmax, BnS), dtype=nl.float32, buffer=nl.sbuf)
+    rsqrt_sb = sbm.alloc_stack((p_dim, BnS), dtype=nl.float32, buffer=nl.sbuf)
     for t_start in range(0, BnS, fmax):
         t_size = min(fmax, BnS - t_start)
         # Compute sum(x^2) via matmul with all-ones matrix. For n_d_tiles>1 the d channels span
         # n_d_tiles free-dim tiles, so accumulate their partial sums in PSUM (n_d_tiles==1 is a
         # single matmul, identical to the non-tiled path).
-        psum_sb = nl.ndarray((nl.tile_size.pmax, t_size), dtype=nl.float32, buffer=nl.psum)
+        psum_sb = nl.ndarray((p_dim, t_size), dtype=nl.float32, buffer=nl.psum)
         for i_d in range(n_d_tiles):
             # Repeated matmuls into the same PSUM auto-accumulate; leave the accumulate flag
             # unset (let the compiler decide) so it is consistent across all d-tile matmuls
@@ -2245,13 +2254,13 @@ def _rms_norm_inplace(
     # Normalize each d-tile: x * rsqrt, optionally scaled by w
     for i_d in range(n_d_tiles):
         x_tile_view = x[:, nl.ds(i_d * BnS, BnS)]
-        out_sb = sbm.alloc_stack((nl.tile_size.pmax, BnS), dtype=nl.float32, buffer=nl.sbuf)
+        out_sb = sbm.alloc_stack((p_dim, BnS), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(out_sb, x_tile_view, rsqrt_sb, nl.multiply)
 
-        # Optional scaling by weights (this d-tile's pmax-wide slice of the [d_head, 1] gamma)
+        # Optional scaling by weights (this d-tile's p_dim-wide slice of the [d_head, 1] gamma)
         if w is not None:
-            w_sb = sbm.alloc_stack((nl.tile_size.pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(w_sb, w.reshape((d_head, 1))[nl.ds(i_d * nl.tile_size.pmax, nl.tile_size.pmax), :])
+            w_sb = sbm.alloc_stack((p_dim, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.dma_copy(w_sb, w.reshape((d_head, 1))[nl.ds(i_d * p_dim, p_dim), :])
             nisa.tensor_scalar(dst=out_sb, data=out_sb, op0=nl.multiply, operand0=w_sb)
 
         # Copy result back to x with original dtype
