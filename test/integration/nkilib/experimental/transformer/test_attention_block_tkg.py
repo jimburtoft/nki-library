@@ -2650,6 +2650,11 @@ RANGE_ATTN_BLK_CFGS = [
     # Gemma3 with pre-rope gamma weights
     AttnBlkTestConfig(batch=1, q_heads=1, d_head=128, H=5376, H_actual=None, S_ctx=1024, S_max_ctx=1024, S_tkg=1,
                         update_cache=False, qk_norm_pre_rope=True, qk_norm_pre_rope_gamma=True),
+    # Pre-rope QK-norm at d_head < pmax (DFlash draft of a padded-hidden target: bias, S_tkg = block size)
+    AttnBlkTestConfig(batch=1, q_heads=4, d_head=64, H=3072, H_actual=2880, S_ctx=2048, S_max_ctx=2048, S_tkg=8,
+                        update_cache=False, qk_norm_pre_rope=True, qk_norm_pre_rope_gamma=True, test_bias=True),
+    AttnBlkTestConfig(batch=4, q_heads=4, d_head=64, H=3072, H_actual=2880, S_ctx=4096, S_max_ctx=4096, S_tkg=4,
+                        update_cache=False, qk_norm_pre_rope=True, qk_norm_pre_rope_gamma=True),
     AttnBlkTestConfig(batch=8, q_heads=4, d_head=128, H=5376, H_actual=None, S_ctx=10240, S_max_ctx=10240, S_tkg=3,
                         update_cache=False, qk_norm_pre_rope=True, qk_norm_pre_rope_gamma=True, test_bias=True),
     AttnBlkTestConfig(batch=1, q_heads=1, d_head=128, H=5376, H_actual=None, S_ctx=1024, S_max_ctx=1024, S_tkg=1,
