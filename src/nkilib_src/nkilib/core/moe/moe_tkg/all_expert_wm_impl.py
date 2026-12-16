@@ -157,7 +157,7 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         # ---- gate/up: PSUM [T(+groups), GU] in chunks of 512 columns ----
         gu_sb = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="gu_sb")
         for c in TiledRange(GU, PSUM_FMAX):
-            ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"gu_ps_{c.index}")
+            ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_gu_ps_{c.index}")
             for k0 in range(0, H1_shard, G):
                 for g in range(min(G, H1_shard - k0)):
                     k = k0 + g
@@ -171,7 +171,7 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
             dst = gu_sb[:, nl.ds(c.start_offset, c.size)]
             nisa.tensor_tensor(dst=dst, data1=ps[0:T, 0:c.size], data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
             for g in range(1, min(G, H1_shard)):
-                tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name="gu_tmp")
+                tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"gu_tmp_{c.index}_{g}")
                 nisa.tensor_tensor(dst=tmp[:, 0:c.size], data1=ps[nl.ds(cd * g, T), 0:c.size],
                                    data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
                 nisa.tensor_tensor(dst=dst, data1=dst, data2=tmp[:, 0:c.size], op=nl.add)
@@ -200,7 +200,7 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         # ---- transpose act [T, I] -> act_T [128, I1, T] ----
         act_T = alloc((H0, I1, T), dtype=io_dtype, buffer=nl.sbuf, name="act_T")
         for i in range(I1):
-            tp = nl.ndarray((H0, T), dtype=io_dtype, buffer=nl.psum, name=f"act_tp_{i % 4}")
+            tp = nl.ndarray((H0, T), dtype=io_dtype, buffer=nl.psum, name=f"wm_e{e}_act_tp_{i}")
             nisa.nc_transpose(dst=tp, data=act[:, nl.ds(i * H0, H0)])
             nisa.tensor_copy(dst=act_T[:, i, :], src=tp)
 
@@ -208,7 +208,7 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         a_e = aff_sb[0:T, nl.ds(e, 1)]
         Gd = min(G, I1)
         for c in TiledRange(H_shard, PSUM_FMAX):
-            ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"dn_ps_{c.index}")
+            ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_dn_ps_{c.index}")
             for k0 in range(0, I1, Gd):
                 for g in range(min(Gd, I1 - k0)):
                     k = k0 + g
@@ -219,11 +219,11 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
                         tile_position=(0, cd * g) if Gd > 1 else (),
                         tile_size=(H0, cd) if Gd > 1 else (),
                     )
-            y = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name="dn_y")
+            y = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"dn_y_{c.index}")
             nisa.tensor_tensor(dst=y[:, 0:c.size], data1=ps[0:T, 0:c.size],
                                data2=s_dn[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
             for g in range(1, Gd):
-                tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name="dn_tmp")
+                tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"dn_tmp_{c.index}_{g}")
                 nisa.tensor_tensor(dst=tmp[:, 0:c.size], data1=ps[nl.ds(cd * g, T), 0:c.size],
                                    data2=s_dn[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
                 nisa.tensor_tensor(dst=y[:, 0:c.size], data1=y[:, 0:c.size], data2=tmp[:, 0:c.size], op=nl.add)
