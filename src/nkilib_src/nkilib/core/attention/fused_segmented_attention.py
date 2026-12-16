@@ -1245,17 +1245,18 @@ def fused_segmented_attention_impl_multihead(
             bufs = bufs_list[h]
             sink_h = bufs.sink_sb if sink_list is not None else None
             if is_kvp:
-                # KVP pre-allocates separate prior K/V buffers (helper expects them preloaded).
+                # KVP pre-allocates separate prior K/V buffers (helper expects them preloaded). K and V keep
+                # the cache dtype like the active K/V buffers, so load_kv_cache_fn copies them with no cast.
                 k_prior_sbuf = allocator.alloc_sbuf_tensor(
                     shape=(d_tile_size_par_dim, _K_TILE_SZ),
-                    dtype=nl.bfloat16,
+                    dtype=k_cache.dtype,
                     block_dim=[num_k_tiles_per_seg, num_d_tiles],
                     num_free_tiles=[num_k_tiles_per_seg, num_d_tiles],
                     align_to=32,
                 )
                 v_prior_sbuf = allocator.alloc_sbuf_tensor(
                     shape=(_V_TILE_SZ, d_tile_size_free_dim),
-                    dtype=nl.bfloat16,
+                    dtype=v_cache.dtype,
                     block_dim=[num_v_tiles_for_prior, num_d_tiles_free_dim],
                     num_free_tiles=[num_v_tiles_for_prior, num_d_tiles_free_dim],
                 )

@@ -592,22 +592,39 @@ class TestKVParallelSegmentedPrefill:
             atol=1e-2,
         )
 
-    @pytest.mark.fast
+    _FP8_PACKED_PARAM_NAMES = (
+        "group_size,q_heads_per_rank,seqlen,block_size,seg_size,prior_tokens,num_global_blocks,q_scale"
+    )
+
+    _FP8_PACKED_PARAMS = [
+        pytest.param(2, 2, 512, 128, 512, 512, 16, 1.0, marks=pytest.mark.fast, id="g2_qh2_s512_b128_prior512"),
+        # Partial prior segment with a block size of 16: the prior K and V tiles must keep the cache dtype, or
+        # the V copy starts at partition 16 and fails to compile.
+        pytest.param(2, 2, 512, 16, 512, 528, 80, 1.0, marks=pytest.mark.fast, id="g2_qh2_s512_b16_prior528"),
+        # Decode context parallelism of 4 with one Q head per rank and a partial prior segment. Q of a larger
+        # norm separates a wrong prior K read from rounding.
+        pytest.param(
+            4, 1, 2048, 32, 2048, 2048, 256, 24.0, marks=pytest.mark.fast, id="g4_qh1_s2048_b32_prior2048_q24"
+        ),
+    ]
+
+    @pytest.mark.parametrize(_FP8_PACKED_PARAM_NAMES, _FP8_PACKED_PARAMS)
     def test_kv_parallel_segmented_prefill_interleaved_fp8_packed(
         self,
         test_manager: Orchestrator,
+        group_size: int,
+        q_heads_per_rank: int,
+        seqlen: int,
+        block_size: int,
+        seg_size: int,
+        prior_tokens: int,
+        num_global_blocks: int,
+        q_scale: float,
     ):
         """Packed FP8 KV uses dequant scales through the interleaved CP path."""
         np.random.seed(42)
 
-        group_size = 2
-        q_heads_per_rank = 2
-        seqlen = 512
         head_dim = 128
-        block_size = 128
-        seg_size = 512
-        prior_tokens = 512
-        num_global_blocks = 16
         lnc_degree = 2
         num_kv_heads = 1
         k_dequant_scale = np.full(head_dim, 0.25, dtype=np.float32)
@@ -623,7 +640,7 @@ class TestKVParallelSegmentedPrefill:
             head_dim,
         ).astype(nl.bfloat16)
         q_global = dt.static_cast(
-            q_global.astype(np.float32) * softmax_scale,
+            q_global.astype(np.float32) * softmax_scale * q_scale,
             nl.bfloat16,
         )
         k_real = np.random.uniform(
