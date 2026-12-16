@@ -40,6 +40,10 @@ from ...utils.common_types import ExpertAffinityScaleMode
 
 PSUM_FMAX = 512
 
+# Marker for callers: the all-expert path accepts bf16 ROW scales (exact for power-of-two scales) and uses the
+# weights-moving kernel when NKILIB_MOE_WM is "on" or "auto".
+SUPPORTS_BF16_ROW_SCALE = True
+
 import os as _os
 
 _WM_COLGROUPS = _os.environ.get("NKILIB_MOE_WM_COLGROUPS", "0") == "1"
