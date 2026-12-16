@@ -40,6 +40,10 @@ from ...utils.common_types import ExpertAffinityScaleMode
 
 PSUM_FMAX = 512
 
+import os as _os
+
+_WM_COLGROUPS = _os.environ.get("NKILIB_MOE_WM_COLGROUPS", "0") == "1"
+
 
 def all_expert_wm_supported(params: MLPParameters, T: int) -> bool:
     """Return True if the weights-moving all-expert path supports these parameters."""
@@ -90,7 +94,8 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
     kernel_assert(H_shard % PSUM_FMAX == 0, f"H_shard must be a multiple of 512, got {H_shard}")
     I1 = I // H0
     GU = 2 * I
-    cd = _col_dim(T)
+    # One accumulation group per 512-column chunk (PE column groups serialized on hardware: no gain).
+    cd = _col_dim(T) if _WM_COLGROUPS else 128
     G = H0 // cd
 
     hidden = params.hidden_tensor
@@ -169,14 +174,17 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
                         tile_size=(H0, cd) if G > 1 else (),
                     )
             dst = gu_sb[:, nl.ds(c.start_offset, c.size)]
-            nisa.tensor_tensor(dst=dst, data1=ps[0:T, 0:c.size], data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
+            if gu_b is not None and sid == 0:
+                # dst = psum * scale + bias  (one pass; bias only on core 0 before the cross-core add)
+                nisa.tensor_tensor(dst=dst, data1=ps[0:T, 0:c.size], data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
+                nisa.tensor_tensor(dst=dst, data1=dst, data2=b_gu[:, nl.ds(c.start_offset, c.size)], op=nl.add)
+            else:
+                nisa.tensor_tensor(dst=dst, data1=ps[0:T, 0:c.size], data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
             for g in range(1, min(G, H1_shard)):
                 tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"gu_tmp_{c.index}_{g}")
                 nisa.tensor_tensor(dst=tmp[:, 0:c.size], data1=ps[nl.ds(cd * g, T), 0:c.size],
                                    data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
                 nisa.tensor_tensor(dst=dst, data1=dst, data2=tmp[:, 0:c.size], op=nl.add)
-        if gu_b is not None and sid == 0:
-            nisa.tensor_tensor(dst=gu_sb, data1=gu_sb, data2=b_gu, op=nl.add)
         if n_prg > 1:
             recv = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="gu_recv")
             nisa.sendrecv(src=gu_sb, dst=recv, send_to_rank=1 - sid, recv_from_rank=1 - sid, pipe_id=0)
