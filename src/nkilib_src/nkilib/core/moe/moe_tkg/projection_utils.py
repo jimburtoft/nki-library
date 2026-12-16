@@ -83,6 +83,12 @@ def prepare_gate_up_bias_and_scale(
     gate_w_scale = params.quant_params.gate_w_scale
     up_w_scale = params.quant_params.up_w_scale
 
+    # Column tiling needs [1, I]: a per-expert 1D bias (all-expert select) gets a leading unit dim.
+    if params.use_tkg_gate_up_proj_column_tiling:
+        if gate_b is not None and gate_b.ndim == 1:
+            gate_b = gate_b.expand_dim(dim=0)
+        if up_b is not None and up_b.ndim == 1:
+            up_b = up_b.expand_dim(dim=0)
     # Pre-squeeze bias for LHS/RHS swap path (needs 1D)
     if not params.use_tkg_gate_up_proj_column_tiling:
         if gate_b is not None and gate_b.ndim > 1:
