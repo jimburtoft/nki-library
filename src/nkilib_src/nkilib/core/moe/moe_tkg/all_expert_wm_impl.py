@@ -43,6 +43,7 @@ PSUM_FMAX = 512
 import os as _os
 
 _WM_COLGROUPS = _os.environ.get("NKILIB_MOE_WM_COLGROUPS", "0") == "1"
+_WM_NBUF = int(_os.environ.get("NKILIB_MOE_WM_NBUF", "2"))
 
 
 def all_expert_wm_supported(params: MLPParameters, T: int) -> bool:
@@ -128,10 +129,12 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         aff_sb = alloc((T, E), dtype=aff.dtype, buffer=nl.sbuf, name="wm_aff")
         nisa.dma_copy(dst=aff_sb, src=aff[0:T, 0:E])
 
-    for e in range(E):
-        sbm.set_name_prefix(f"wm_e{e}_")
-        # ---- weights for this expert (SBUF) ----
-        w_gu = alloc((H0, H1_shard, GU), dtype=w_dtype, buffer=nl.sbuf, name="w_gu")
+    NBUF = _WM_NBUF
+
+    def _load_expert(e, slot):
+        """Issue the DMAs for expert e into buffer slot (weights, scales, biases)."""
+        bufs = {}
+        w_gu = alloc((H0, H1_shard, GU), dtype=w_dtype, buffer=nl.sbuf, name=f"w_gu_s{slot}_e{e}")
         for g in range(2):
             if gu_major:
                 src = gu_w.select(dim=0, index=e).select(dim=0, index=g)               # [H, I]
@@ -139,25 +142,33 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
                 src = gu_w.select(dim=0, index=e).select(dim=1, index=g)               # [H, I]
             src = src.slice(dim=0, start=h_base, end=h_base + H_shard).reshape_dim(dim=0, shape=(H0, H1_shard))
             nisa.dma_copy(dst=w_gu[:, :, nl.ds(g * I, I)], src=src, dge_mode=nisa.dge_mode.hwdge)
-        w_dn = alloc((H0, I1, H_shard), dtype=w_dtype, buffer=nl.sbuf, name="w_dn")
+        w_dn = alloc((H0, I1, H_shard), dtype=w_dtype, buffer=nl.sbuf, name=f"w_dn_s{slot}_e{e}")
         dsrc = dn_w.select(dim=0, index=e).slice(dim=1, start=h_base, end=h_base + H_shard)    # [I, H_shard]
         nisa.dma_copy(dst=w_dn, src=dsrc.reshape_dim(dim=0, shape=(I1, H0)).permute((1, 0, 2)),
                       dge_mode=nisa.dge_mode.hwdge)
-
-        # ---- per-channel scales and biases, broadcast over the T partitions ----
-        s_gu = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="s_gu")
+        s_gu = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"s_gu_s{slot}_e{e}")
         gs = gu_s.select(dim=0, index=e).reshape((1, GU))
         nisa.dma_copy(dst=s_gu, src=gs.broadcast(dim=0, size=T))
-        s_dn = alloc((T, H_shard), dtype=nl.float32, buffer=nl.sbuf, name="s_dn")
+        s_dn = alloc((T, H_shard), dtype=nl.float32, buffer=nl.sbuf, name=f"s_dn_s{slot}_e{e}")
         ds_ = dn_s.select(dim=0, index=e).reshape((1, dn_s.shape[-1])).slice(dim=1, start=h_base, end=h_base + H_shard)
         nisa.dma_copy(dst=s_dn, src=ds_.broadcast(dim=0, size=T))
+        b_gu = b_dn = None
         if gu_b is not None:
-            b_gu = alloc((T, GU), dtype=gu_b.dtype, buffer=nl.sbuf, name="b_gu")
+            b_gu = alloc((T, GU), dtype=gu_b.dtype, buffer=nl.sbuf, name=f"b_gu_s{slot}_e{e}")
             nisa.dma_copy(dst=b_gu, src=gu_b.select(dim=0, index=e).reshape((1, GU)).broadcast(dim=0, size=T))
         if dn_b is not None:
-            b_dn = alloc((T, H_shard), dtype=dn_b.dtype, buffer=nl.sbuf, name="b_dn")
+            b_dn = alloc((T, H_shard), dtype=dn_b.dtype, buffer=nl.sbuf, name=f"b_dn_s{slot}_e{e}")
             nisa.dma_copy(dst=b_dn, src=dn_b.select(dim=0, index=e).reshape((1, dn_b.shape[-1]))
                           .slice(dim=1, start=h_base, end=h_base + H_shard).broadcast(dim=0, size=T))
+        return w_gu, w_dn, s_gu, s_dn, b_gu, b_dn
+
+    loaded = {}
+    for e in range(min(NBUF, E)):
+        loaded[e] = _load_expert(e, e % NBUF)
+
+    for e in range(E):
+        sbm.set_name_prefix(f"wm_e{e}_")
+        w_gu, w_dn, s_gu, s_dn, b_gu, b_dn = loaded.pop(e)
 
         # ---- gate/up: PSUM [T(+groups), GU] in chunks of 512 columns ----
         gu_sb = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="gu_sb")
@@ -176,6 +187,8 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
                         tile_position=(0, cd * g) if G > 1 else (),
                         tile_size=(H0, cd) if G > 1 else (),
                     )
+        if e + NBUF < E:
+            loaded[e + NBUF] = _load_expert(e + NBUF, (e + NBUF) % NBUF)
         for c in gu_chunks:
             ps = gu_ps[c.index]
             dst = gu_sb[:, nl.ds(c.start_offset, c.size)]
