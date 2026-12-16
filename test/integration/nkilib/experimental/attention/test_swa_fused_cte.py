@@ -233,6 +233,7 @@ class TestSwaFusedCTE:
         cache_dtype=None,
         k_scale_val=None,
         v_scale_val=None,
+        use_auto_alloc=False,
         # Fused kernel chains three bf16 matmuls (QKV -> attention PV -> output proj), so error
         # compounds beyond the ~1% a single attention matmul sees (worst tile ~3.5% rel on
         # large-magnitude outputs). The K/V caches match the golden exactly, which confirms the
@@ -248,7 +249,7 @@ class TestSwaFusedCTE:
         bs = 1
 
         def input_generator(test_config, input_tensor_def=None):
-            return generate_inputs(
+            inputs = generate_inputs(
                 bs=bs,
                 num_q_heads=num_q_heads,
                 num_kv_heads=num_kv_heads,
@@ -265,6 +266,9 @@ class TestSwaFusedCTE:
                 k_scale_val=k_scale_val,
                 v_scale_val=v_scale_val,
             )
+            if use_auto_alloc:
+                inputs["use_auto_alloc"] = True
+            return inputs
 
         def output_tensor_descriptor(kernel_input):
             S = q_active
@@ -307,6 +311,7 @@ class TestSwaFusedCTE:
         [0, 64, 128, 256],
         ids=["no_prior", "partial_prior", "full_prior", "over_window_prior"],  # 256 > W=128
     )
+    @pytest.mark.parametrize("use_auto_alloc", [False, True], ids=["manual_alloc", "auto_alloc"])
     def test_swa_fused_cte_tiny(
         self,
         test_manager: Orchestrator,
@@ -316,6 +321,7 @@ class TestSwaFusedCTE:
         n_kv_heads,
         block_size,
         prior_tokens,
+        use_auto_alloc,
     ):
         """Tiny sim-only config: H=256, q_active=256, head_dim=64 — fast accuracy loop.
 
@@ -324,7 +330,7 @@ class TestSwaFusedCTE:
         """
 
         def input_generator(test_config, input_tensor_def=None):
-            return generate_inputs(
+            inputs = generate_inputs(
                 bs=1,
                 num_q_heads=n_q_heads,
                 num_kv_heads=n_kv_heads,
@@ -337,6 +343,9 @@ class TestSwaFusedCTE:
                 sink_value=2.0,
                 dtype=nl.bfloat16,
             )
+            if use_auto_alloc:
+                inputs["use_auto_alloc"] = True
+            return inputs
 
         def output_tensor_descriptor(kernel_input):
             n_prior_blocks = (prior_tokens + block_size - 1) // block_size
@@ -438,6 +447,7 @@ class TestSwaFusedCTE:
     @pytest.mark.parametrize("n_q_heads, n_kv_heads", SHARD_CONFIGS)
     @pytest.mark.parametrize("q_active", [4096, 8192])
     @pytest.mark.parametrize("prior_tokens", [0, _SWA // 2, _SWA], ids=["no_prior", "partial_prior", "with_prior"])
+    @pytest.mark.parametrize("use_auto_alloc", [False, True], ids=["manual_alloc", "auto_alloc"])
     def test_swa_fused_cte(
         self,
         test_manager: Orchestrator,
@@ -447,8 +457,10 @@ class TestSwaFusedCTE:
         n_kv_heads,
         q_active,
         prior_tokens,
+        use_auto_alloc,
     ):
-        """GPT-OSS SWA fused block: TP4/TP8 x prior/no-prior x q_active in {4k, 8k}, sink=2.0."""
+        """GPT-OSS SWA fused block: TP4/TP8 x prior/no-prior x q_active in {4k, 8k}, sink=2.0,
+        with manual (ModularAllocator) and compiler-placed (use_auto_alloc) SBUF."""
         self._run(
             test_manager=test_manager,
             platform_target=platform_target,
@@ -456,6 +468,7 @@ class TestSwaFusedCTE:
             num_kv_heads=n_kv_heads,
             q_active=q_active,
             prior_tokens=prior_tokens,
+            use_auto_alloc=use_auto_alloc,
         )
 
     # Smaller paged-cache block sizes (32/64): the 128-token tile/window spans 128//block_size

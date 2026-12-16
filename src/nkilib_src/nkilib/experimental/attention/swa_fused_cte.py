@@ -127,6 +127,7 @@ def swa_fused_cte(
     d_head: int = 64,
     k_scale: nl.NkiTensor = None,  # [128,1] fp32 per-tensor K dequant scale; required iff k_cache is FP8
     v_scale: nl.NkiTensor = None,  # [128,1] fp32 per-tensor V dequant scale; required iff v_cache is FP8
+    use_auto_alloc: bool = False,
 ):
     """Fused GPT-OSS SWA block. Returns (out [B,S,H], k_cache, v_cache) with caches updated in place.
 
@@ -138,6 +139,10 @@ def swa_fused_cte(
     prior window is dequantized to bf16 on load (carry stays bf16, attention math unchanged);
     freshly-computed K is quantized + packed and V is quantized (token-major, no pack) on the write-back
     scatter. Dequant/quant use the per-tensor static k_scale/v_scale.
+
+    use_auto_alloc: when True, SBUF tensors are created without an explicit address and the
+    compiler places them (ModularAllocator use_auto_alloc). The arithmetic and the outputs are
+    the same as with the default manual placement.
     """
     B, S, H = hidden_states.shape
 
@@ -190,7 +195,7 @@ def swa_fused_cte(
         kv_count=kv_count,
     )
 
-    allocator = ModularAllocator(initial_address=0)
+    allocator = ModularAllocator(initial_address=0, use_auto_alloc=use_auto_alloc)
     for b in range(B):
         base_addr = allocator.get_current_address()
         _swa_fused_one_batch(

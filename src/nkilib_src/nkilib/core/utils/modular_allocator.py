@@ -59,14 +59,18 @@ class ModularAllocator(nl.NKIObject):
       allocator.set_current_address(new_addr)
     """
 
-    def __init__(self, initial_address: int = 0):
+    def __init__(self, initial_address: int = 0, use_auto_alloc: bool = False):
         """
         Initialize the ModularAllocator.
 
         Args:
           initial_address: Starting address for SBUF allocations (default: 0)
+          use_auto_alloc: If True, tensors are created without an explicit address and the
+            compiler places them; address bookkeeping still advances so callers that save and
+            restore the current address keep working (default: False)
         """
         self._current_address = initial_address
+        self._use_auto_alloc = use_auto_alloc
 
     def get_current_address(self) -> int:
         """
@@ -188,7 +192,7 @@ class ModularAllocator(nl.NKIObject):
                 shape=shape,
                 dtype=dtype,
                 buffer=nl.sbuf,
-                address=(base_partition, self._current_address),
+                address=None if self._use_auto_alloc else (base_partition, self._current_address),
             )
             end_addr = self._current_address + tile_size_bytes
             logger.debug(f"Single tensor allocated: [{self._current_address}, {end_addr})")
@@ -212,6 +216,7 @@ class ModularAllocator(nl.NKIObject):
             base_partition,
             self._current_address,
             tile_size_bytes,
+            self._use_auto_alloc,
         )
 
         # Update current address after allocation
@@ -234,6 +239,7 @@ def _allocate_recursive(
     base_partition: int,
     sca: int,
     tile_size_bytes: int,
+    use_auto_alloc: bool = False,
 ):
     """Recursively build nested list structure for modular allocation."""
     if depth == len(block_dim):
@@ -250,7 +256,7 @@ def _allocate_recursive(
             shape=shape,
             dtype=dtype,
             buffer=nl.sbuf,
-            address=(base_partition, sca + addr_offset * tile_size_bytes),
+            address=None if use_auto_alloc else (base_partition, sca + addr_offset * tile_size_bytes),
         )
         return tensor
     else:
@@ -268,6 +274,7 @@ def _allocate_recursive(
                     base_partition,
                     sca,
                     tile_size_bytes,
+                    use_auto_alloc,
                 )
             )
         return result

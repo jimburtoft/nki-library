@@ -140,6 +140,7 @@ def swa_fused_cte_torch_ref(
     d_head: int = 64,
     k_scale: torch.Tensor = None,
     v_scale: torch.Tensor = None,
+    use_auto_alloc: bool = False,
 ) -> dict:
     # FP8 KV cache: the K cache arrives PACKED (num_blocks, num_kv_heads, block_size//2, d_head, 2) fp8;
     # the V cache arrives UNPACKED, token-major (num_blocks, num_kv_heads, block_size, d_head) fp8 (same
