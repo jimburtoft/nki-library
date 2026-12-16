@@ -46,6 +46,12 @@ from .moe_tkg_utils import (
 )
 from .projection_utils import input_norm_load, transpose_store
 
+import os as _os
+
+# Weights-moving all-expert path (all_expert_wm_impl): "off", "on", or "auto" (T >= _WM_MIN_T).
+_WM_MODE = _os.environ.get("NKILIB_MOE_WM", "off")
+_WM_MIN_T = int(_os.environ.get("NKILIB_MOE_WM_MIN_T", "32"))
+
 # Gate/up weights may be passed gate/up-major as [E, 2, H, I] (detected by shape[1] == 2).
 SUPPORTS_GATE_UP_MAJOR = True
 
@@ -322,8 +328,13 @@ def _all_expert_moe_tkg(
 
     if dynamism_cfg.is_all_expert_dynamic:
         return _all_expert_moe_tkg_dynamic(params, dynamism_cfg, output)
-    else:
-        return _all_expert_moe_tkg_static(params, output)
+    if _WM_MODE != "off":
+        from .all_expert_wm_impl import _all_expert_moe_tkg_wm, all_expert_wm_supported
+
+        T = MLPTKGConstants.calculate_constants(params).T
+        if all_expert_wm_supported(params, T) and (_WM_MODE == "on" or T >= _WM_MIN_T):
+            return _all_expert_moe_tkg_wm(params, output)
+    return _all_expert_moe_tkg_static(params, output)
 
 
 def _all_expert_moe_tkg_dynamic(
