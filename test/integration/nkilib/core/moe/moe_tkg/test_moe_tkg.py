@@ -792,8 +792,6 @@ MOE_TKG_SWEEP_PARAM_NAMES = (
 MOE_TKG_MODEL_PARAMS = [tuple(cfg) for cfg in moe_tkg_model_configs]
 
 
-@pytest_test_metadata(name="MoE TKG")
-@pytest_marks(["moe", "tkg"])
 # GPT-OSS 20B per TP4 rank, all-expert decode at serving batches (FP8 ROW, bias, clamp, POST_SCALE).
 GO20_PARAMS = [
     (2, t, 3072, 768, 32, 4, ActFnType.Swish, ExpertAffinityScaleMode.POST_SCALE, True, nl.float8_e4m3, QuantizationType.ROW, nl.bfloat16, True, True)
@@ -801,6 +799,8 @@ GO20_PARAMS = [
 ]
 
 
+@pytest_test_metadata(name="MoE TKG")
+@pytest_marks(["moe", "tkg"])
 class TestMoeTkgKernel:
     @pytest.mark.platforms(exclude=[Platforms.TRN1])
     @pytest_parametrize(MOE_TKG_PARAM_NAMES, GO20_PARAMS, abbrevs=_ABBREVS)
