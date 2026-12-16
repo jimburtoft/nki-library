@@ -161,18 +161,23 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
 
         # ---- gate/up: PSUM [T(+groups), GU] in chunks of 512 columns ----
         gu_sb = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="gu_sb")
-        for c in TiledRange(GU, PSUM_FMAX):
-            ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_gu_ps_{c.index}")
-            for k0 in range(0, H1_shard, G):
-                for g in range(min(G, H1_shard - k0)):
-                    k = k0 + g
+        # K outer, 512-column chunks inner: the x^T tile stays loaded for all chunks (one LDWEIGHTS per K tile).
+        gu_chunks = list(TiledRange(GU, PSUM_FMAX))
+        gu_ps = [nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_gu_ps_{c.index}")
+                 for c in gu_chunks]
+        for k0 in range(0, H1_shard, G):
+            for g in range(min(G, H1_shard - k0)):
+                k = k0 + g
+                for c in gu_chunks:
                     nisa.nc_matmul(
-                        dst=ps[nl.ds(cd * g, T), 0:c.size],
+                        dst=gu_ps[c.index][nl.ds(cd * g, T), 0:c.size],
                         stationary=hidden.select(dim=hidden_h1_dim, index=k),
                         moving=w_gu[:, k, nl.ds(c.start_offset, c.size)],
                         tile_position=(0, cd * g) if G > 1 else (),
                         tile_size=(H0, cd) if G > 1 else (),
                     )
+        for c in gu_chunks:
+            ps = gu_ps[c.index]
             dst = gu_sb[:, nl.ds(c.start_offset, c.size)]
             if gu_b is not None and sid == 0:
                 # dst = psum * scale + bias  (one pass; bias only on core 0 before the cross-core add)
@@ -215,18 +220,22 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         # ---- down: PSUM [T, H_shard] in chunks of 512 columns ----
         a_e = aff_sb[0:T, nl.ds(e, 1)]
         Gd = min(G, I1)
-        for c in TiledRange(H_shard, PSUM_FMAX):
-            ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_dn_ps_{c.index}")
-            for k0 in range(0, I1, Gd):
-                for g in range(min(Gd, I1 - k0)):
-                    k = k0 + g
+        dn_chunks = list(TiledRange(H_shard, PSUM_FMAX))
+        dn_ps = [nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_dn_ps_{c.index}")
+                 for c in dn_chunks]
+        for k0 in range(0, I1, Gd):
+            for g in range(min(Gd, I1 - k0)):
+                k = k0 + g
+                for c in dn_chunks:
                     nisa.nc_matmul(
-                        dst=ps[nl.ds(cd * g, T), 0:c.size],
+                        dst=dn_ps[c.index][nl.ds(cd * g, T), 0:c.size],
                         stationary=act_T[:, k, :],
                         moving=w_dn[:, k, nl.ds(c.start_offset, c.size)],
                         tile_position=(0, cd * g) if Gd > 1 else (),
                         tile_size=(H0, cd) if Gd > 1 else (),
                     )
+        for c in dn_chunks:
+            ps = dn_ps[c.index]
             y = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"dn_y_{c.index}")
             nisa.tensor_tensor(dst=y[:, 0:c.size], data1=ps[0:T, 0:c.size],
                                data2=s_dn[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
