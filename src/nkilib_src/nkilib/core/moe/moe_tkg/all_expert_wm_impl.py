@@ -44,6 +44,8 @@ import os as _os
 
 _WM_COLGROUPS = _os.environ.get("NKILIB_MOE_WM_COLGROUPS", "0") == "1"
 _WM_NBUF = int(_os.environ.get("NKILIB_MOE_WM_NBUF", "3"))
+# PROBE ONLY (wrong results): skip the per-expert scale/bias broadcast DMAs to time their cost.
+_WM_PROBE_NO_SB = _os.environ.get("NKILIB_MOE_WM_PROBE_NO_SB", "0") == "1"
 
 
 def all_expert_wm_supported(params: MLPParameters, T: int) -> bool:
@@ -146,20 +148,26 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         dsrc = dn_w.select(dim=0, index=e).slice(dim=1, start=h_base, end=h_base + H_shard)    # [I, H_shard]
         nisa.dma_copy(dst=w_dn, src=dsrc.reshape_dim(dim=0, shape=(I1, H0)).permute((1, 0, 2)),
                       dge_mode=nisa.dge_mode.hwdge)
-        s_gu = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"s_gu_s{slot}_e{e}")
+        # Scales arrive as fp32 rows; when the caller passes a bf16 copy (power-of-two scales are exact
+        # in bf16) the stride-0 broadcast DMA moves half the bytes.
+        s_gu = alloc((T, GU), dtype=gu_s.dtype, buffer=nl.sbuf, name=f"s_gu_s{slot}_e{e}")
         gs = gu_s.select(dim=0, index=e).reshape((1, GU))
-        nisa.dma_copy(dst=s_gu, src=gs.broadcast(dim=0, size=T))
-        s_dn = alloc((T, H_shard), dtype=nl.float32, buffer=nl.sbuf, name=f"s_dn_s{slot}_e{e}")
+        if not _WM_PROBE_NO_SB or e == 0:
+            nisa.dma_copy(dst=s_gu, src=gs.broadcast(dim=0, size=T))
+        s_dn = alloc((T, H_shard), dtype=dn_s.dtype, buffer=nl.sbuf, name=f"s_dn_s{slot}_e{e}")
         ds_ = dn_s.select(dim=0, index=e).reshape((1, dn_s.shape[-1])).slice(dim=1, start=h_base, end=h_base + H_shard)
-        nisa.dma_copy(dst=s_dn, src=ds_.broadcast(dim=0, size=T))
+        if not _WM_PROBE_NO_SB or e == 0:
+            nisa.dma_copy(dst=s_dn, src=ds_.broadcast(dim=0, size=T))
         b_gu = b_dn = None
         if gu_b is not None:
             b_gu = alloc((T, GU), dtype=gu_b.dtype, buffer=nl.sbuf, name=f"b_gu_s{slot}_e{e}")
-            nisa.dma_copy(dst=b_gu, src=gu_b.select(dim=0, index=e).reshape((1, GU)).broadcast(dim=0, size=T))
+            if not _WM_PROBE_NO_SB or e == 0:
+                nisa.dma_copy(dst=b_gu, src=gu_b.select(dim=0, index=e).reshape((1, GU)).broadcast(dim=0, size=T))
         if dn_b is not None:
             b_dn = alloc((T, H_shard), dtype=dn_b.dtype, buffer=nl.sbuf, name=f"b_dn_s{slot}_e{e}")
-            nisa.dma_copy(dst=b_dn, src=dn_b.select(dim=0, index=e).reshape((1, dn_b.shape[-1]))
-                          .slice(dim=1, start=h_base, end=h_base + H_shard).broadcast(dim=0, size=T))
+            if not _WM_PROBE_NO_SB or e == 0:
+                nisa.dma_copy(dst=b_dn, src=dn_b.select(dim=0, index=e).reshape((1, dn_b.shape[-1]))
+                              .slice(dim=1, start=h_base, end=h_base + H_shard).broadcast(dim=0, size=T))
         return w_gu, w_dn, s_gu, s_dn, b_gu, b_dn
 
     loaded = {}
