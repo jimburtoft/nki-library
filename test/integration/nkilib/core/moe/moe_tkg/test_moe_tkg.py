@@ -819,13 +819,6 @@ class TestMoeTkgKernel:
         kwargs = {k: v for k, v in locals().items() if k not in ("self", "ml_dtypes")}
         kwargs["rtol"] = 5e-2
 
-        def _ref(**kw):
-            kw = dict(kw)
-            for n in ("expert_gate_up_weights_scale", "expert_down_weights_scale"):
-                if kw.get(n) is not None:
-                    kw[n] = np.asarray(kw[n]).astype(np.float32)
-            return moe_tkg_ref(**kw)
-
         orig = build_moe_tkg
 
         def _build(**bk):
@@ -841,7 +834,6 @@ class TestMoeTkgKernel:
         saved = _me.build_moe_tkg
         _me.build_moe_tkg = _build
         try:
-            kwargs["torch_ref"] = _ref
             _run_moe_tkg_test(**kwargs)
         finally:
             _me.build_moe_tkg = saved
