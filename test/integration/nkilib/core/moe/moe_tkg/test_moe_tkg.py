@@ -810,6 +810,42 @@ class TestMoeTkgKernel:
         kwargs["rtol"] = 5e-2
         _run_moe_tkg_test(**kwargs)
 
+    @pytest.mark.platforms(exclude=[Platforms.TRN1])
+    @pytest_parametrize(MOE_TKG_PARAM_NAMES, GO20_PARAMS, abbrevs=_ABBREVS)
+    def test_go20_bf16scale(self, test_manager: Orchestrator, vnc, tokens, hidden, intermediate, expert, top_k, act_fn,
+                            scale_mode, all_expert, q_dtype, q_type, dtype, clamp, bias, platform_target):
+        """Same as test_go20 with power-of-two ROW scales passed as bf16 (exact)."""
+        import ml_dtypes
+        kwargs = {k: v for k, v in locals().items() if k not in ("self", "ml_dtypes")}
+        kwargs["rtol"] = 5e-2
+
+        def _ref(**kw):
+            kw = dict(kw)
+            for n in ("expert_gate_up_weights_scale", "expert_down_weights_scale"):
+                if kw.get(n) is not None:
+                    kw[n] = np.asarray(kw[n]).astype(np.float32)
+            return moe_tkg_ref(**kw)
+
+        orig = build_moe_tkg
+
+        def _build(**bk):
+            ki = orig(**bk)
+            for n in ("expert_gate_up_weights_scale", "expert_down_weights_scale"):
+                v = ki.get(n)
+                if v is not None:
+                    v = np.exp2(np.round(np.log2(np.abs(v) + 1e-30))).astype(np.float32)
+                    ki[n] = v.astype(ml_dtypes.bfloat16)
+            return ki
+
+        import test.integration.nkilib.core.moe.moe_tkg.test_moe_tkg as _me
+        saved = _me.build_moe_tkg
+        _me.build_moe_tkg = _build
+        try:
+            kwargs["torch_ref"] = _ref
+            _run_moe_tkg_test(**kwargs)
+        finally:
+            _me.build_moe_tkg = saved
+
     @pytest_parametrize(MOE_TKG_PARAM_NAMES, MOE_TKG_ALL_PARAMS, abbrevs=_ABBREVS)
     def test_moe_tkg_bfloat16(
         self,
