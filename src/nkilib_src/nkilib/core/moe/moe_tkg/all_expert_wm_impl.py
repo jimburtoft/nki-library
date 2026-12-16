@@ -43,7 +43,7 @@ PSUM_FMAX = 512
 import os as _os
 
 _WM_COLGROUPS = _os.environ.get("NKILIB_MOE_WM_COLGROUPS", "0") == "1"
-_WM_NBUF = int(_os.environ.get("NKILIB_MOE_WM_NBUF", "2"))
+_WM_NBUF = int(_os.environ.get("NKILIB_MOE_WM_NBUF", "3"))
 
 
 def all_expert_wm_supported(params: MLPParameters, T: int) -> bool:
@@ -166,49 +166,35 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
     for e in range(min(NBUF, E)):
         loaded[e] = _load_expert(e, e % NBUF)
 
-    for e in range(E):
-        sbm.set_name_prefix(f"wm_e{e}_")
-        w_gu, w_dn, s_gu, s_dn, b_gu, b_dn = loaded.pop(e)
-
-        # ---- gate/up: PSUM [T(+groups), GU] in chunks of 512 columns ----
-        gu_sb = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="gu_sb")
-        # K outer, 512-column chunks inner: the x^T tile stays loaded for all chunks (one LDWEIGHTS per K tile).
+    def _gate_up_partial(e, bufs):
+        """Stage A: this core's partial gate/up [T, 2I] (H-half contraction, dequant, bias on core 0)."""
+        w_gu, w_dn, s_gu, s_dn, b_gu, b_dn = bufs
+        gu_sb = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"gu_sb_e{e}")
         gu_chunks = list(TiledRange(GU, PSUM_FMAX))
         gu_ps = [nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_gu_ps_{c.index}")
                  for c in gu_chunks]
-        for k0 in range(0, H1_shard, G):
-            for g in range(min(G, H1_shard - k0)):
-                k = k0 + g
-                for c in gu_chunks:
-                    nisa.nc_matmul(
-                        dst=gu_ps[c.index][nl.ds(cd * g, T), 0:c.size],
-                        stationary=hidden.select(dim=hidden_h1_dim, index=k),
-                        moving=w_gu[:, k, nl.ds(c.start_offset, c.size)],
-                        tile_position=(0, cd * g) if G > 1 else (),
-                        tile_size=(H0, cd) if G > 1 else (),
-                    )
-        if e + NBUF < E:
-            loaded[e + NBUF] = _load_expert(e + NBUF, (e + NBUF) % NBUF)
+        for k in range(H1_shard):
+            for c in gu_chunks:
+                nisa.nc_matmul(dst=gu_ps[c.index][0:T, 0:c.size],
+                               stationary=hidden.select(dim=hidden_h1_dim, index=k),
+                               moving=w_gu[:, k, nl.ds(c.start_offset, c.size)])
         for c in gu_chunks:
-            ps = gu_ps[c.index]
             dst = gu_sb[:, nl.ds(c.start_offset, c.size)]
-            if gu_b is not None and sid == 0:
-                # dst = psum * scale + bias  (one pass; bias only on core 0 before the cross-core add)
-                nisa.tensor_tensor(dst=dst, data1=ps[0:T, 0:c.size], data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
+            nisa.tensor_tensor(dst=dst, data1=gu_ps[c.index][0:T, 0:c.size],
+                               data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
+            if b_gu is not None and sid == 0:
                 nisa.tensor_tensor(dst=dst, data1=dst, data2=b_gu[:, nl.ds(c.start_offset, c.size)], op=nl.add)
-            else:
-                nisa.tensor_tensor(dst=dst, data1=ps[0:T, 0:c.size], data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
-            for g in range(1, min(G, H1_shard)):
-                tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"gu_tmp_{c.index}_{g}")
-                nisa.tensor_tensor(dst=tmp[:, 0:c.size], data1=ps[nl.ds(cd * g, T), 0:c.size],
-                                   data2=s_gu[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
-                nisa.tensor_tensor(dst=dst, data1=dst, data2=tmp[:, 0:c.size], op=nl.add)
+        recv = None
         if n_prg > 1:
-            recv = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name="gu_recv")
-            nisa.sendrecv(src=gu_sb, dst=recv, send_to_rank=1 - sid, recv_from_rank=1 - sid, pipe_id=0)
-            nisa.tensor_tensor(dst=gu_sb, data1=gu_sb, data2=recv, op=nl.add)
+            recv = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"gu_recv_e{e}")
+            nisa.sendrecv(src=gu_sb, dst=recv, send_to_rank=1 - sid, recv_from_rank=1 - sid, pipe_id=e % 2)
+        return gu_sb, recv
 
-        # ---- SwiGLU (GPT-OSS clamps), [T, I] ----
+    def _finish(e, bufs, gu_sb, recv):
+        """Stage B: cross-core add, SwiGLU, transpose, down projection, affinity-weighted accumulate."""
+        w_gu, w_dn, s_gu, s_dn, b_gu, b_dn = bufs
+        if recv is not None:
+            nisa.tensor_tensor(dst=gu_sb, data1=gu_sb, data2=recv, op=nl.add)
         gate = gu_sb[:, 0:I]
         up = gu_sb[:, nl.ds(I, I)]
         if params.gate_clamp_upper_limit is not None:
@@ -216,55 +202,54 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         if params.gate_clamp_lower_limit is not None:
             nisa.tensor_scalar(dst=gate, data=gate, op0=nl.maximum, operand0=params.gate_clamp_lower_limit)
         nisa.activation(dst=gate, op=get_nl_act_fn_from_type(params.activation_fn), data=gate, scale=1.0)
-        if params.up_clamp_upper_limit is not None:
-            nisa.tensor_scalar(dst=up, data=up, op0=nl.minimum, operand0=params.up_clamp_upper_limit)
-        if params.up_clamp_lower_limit is not None:
-            nisa.tensor_scalar(dst=up, data=up, op0=nl.maximum, operand0=params.up_clamp_lower_limit)
-        act = alloc((T, I), dtype=io_dtype, buffer=nl.sbuf, name="act")
+        if params.up_clamp_upper_limit is not None or params.up_clamp_lower_limit is not None:
+            hi = params.up_clamp_upper_limit
+            lo = params.up_clamp_lower_limit
+            if hi is not None and lo is not None:
+                nisa.tensor_scalar(dst=up, data=up, op0=nl.minimum, operand0=hi, op1=nl.maximum, operand1=lo)
+            elif hi is not None:
+                nisa.tensor_scalar(dst=up, data=up, op0=nl.minimum, operand0=hi)
+            else:
+                nisa.tensor_scalar(dst=up, data=up, op0=nl.maximum, operand0=lo)
+        act = alloc((T, I), dtype=io_dtype, buffer=nl.sbuf, name=f"act_e{e}")
         nisa.tensor_tensor(dst=act, data1=gate, data2=up, op=nl.multiply)
-
-        # ---- transpose act [T, I] -> act_T [128, I1, T] ----
-        act_T = alloc((H0, I1, T), dtype=io_dtype, buffer=nl.sbuf, name="act_T")
+        act_T = alloc((H0, I1, T), dtype=io_dtype, buffer=nl.sbuf, name=f"act_T_e{e}")
         for i in range(I1):
             tp = nl.ndarray((H0, T), dtype=io_dtype, buffer=nl.psum, name=f"wm_e{e}_act_tp_{i}")
             nisa.nc_transpose(dst=tp, data=act[:, nl.ds(i * H0, H0)])
             nisa.tensor_copy(dst=act_T[:, i, :], src=tp)
-
-        # ---- down: PSUM [T, H_shard] in chunks of 512 columns ----
         a_e = aff_sb[0:T, nl.ds(e, 1)]
-        Gd = min(G, I1)
         dn_chunks = list(TiledRange(H_shard, PSUM_FMAX))
         dn_ps = [nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_dn_ps_{c.index}")
                  for c in dn_chunks]
-        for k0 in range(0, I1, Gd):
-            for g in range(min(Gd, I1 - k0)):
-                k = k0 + g
-                for c in dn_chunks:
-                    nisa.nc_matmul(
-                        dst=dn_ps[c.index][nl.ds(cd * g, T), 0:c.size],
-                        stationary=act_T[:, k, :],
-                        moving=w_dn[:, k, nl.ds(c.start_offset, c.size)],
-                        tile_position=(0, cd * g) if Gd > 1 else (),
-                        tile_size=(H0, cd) if Gd > 1 else (),
-                    )
+        for k in range(I1):
+            for c in dn_chunks:
+                nisa.nc_matmul(dst=dn_ps[c.index][0:T, 0:c.size], stationary=act_T[:, k, :],
+                               moving=w_dn[:, k, nl.ds(c.start_offset, c.size)])
         for c in dn_chunks:
-            ps = dn_ps[c.index]
-            y = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"dn_y_{c.index}")
-            nisa.tensor_tensor(dst=y[:, 0:c.size], data1=ps[0:T, 0:c.size],
+            y = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"dn_y_e{e}_{c.index}")
+            nisa.tensor_tensor(dst=y[:, 0:c.size], data1=dn_ps[c.index][0:T, 0:c.size],
                                data2=s_dn[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
-            for g in range(1, Gd):
-                tmp = alloc((T, PSUM_FMAX), dtype=nl.float32, buffer=nl.sbuf, name=f"dn_tmp_{c.index}_{g}")
-                nisa.tensor_tensor(dst=tmp[:, 0:c.size], data1=ps[nl.ds(cd * g, T), 0:c.size],
-                                   data2=s_dn[:, nl.ds(c.start_offset, c.size)], op=nl.multiply)
-                nisa.tensor_tensor(dst=y[:, 0:c.size], data1=y[:, 0:c.size], data2=tmp[:, 0:c.size], op=nl.add)
-            if dn_b is not None:
+            if b_dn is not None:
                 nisa.tensor_tensor(dst=y[:, 0:c.size], data1=y[:, 0:c.size],
                                    data2=b_dn[:, nl.ds(c.start_offset, c.size)], op=nl.add)
-            # acc += affinity[t, e] * y   (per-partition scalar)
             nisa.scalar_tensor_tensor(dst=acc[:, nl.ds(c.start_offset, c.size)], data=y[:, 0:c.size],
                                       op0=nl.multiply, operand0=a_e, op1=nl.add,
                                       operand1=acc[:, nl.ds(c.start_offset, c.size)])
-        sbm.increment_section()
+
+    # Software pipeline: stage A of expert e+1 is issued before stage B of expert e, so the gate/up
+    # matmuls of the next expert run while this expert waits for the cross-core exchange.
+    pending = None
+    for e in range(E):
+        sbm.set_name_prefix(f"wm_e{e}_")
+        bufs = loaded.pop(e)
+        part = _gate_up_partial(e, bufs)
+        if e + NBUF < E:
+            loaded[e + NBUF] = _load_expert(e + NBUF, (e + NBUF) % NBUF)
+        if pending is not None:
+            _finish(*pending)
+        pending = (e, bufs) + part
+    _finish(*pending)
 
     out_sb = alloc((T, H_shard), dtype=output.dtype, buffer=nl.sbuf, name="wm_out")
     nisa.tensor_copy(dst=out_sb, src=acc)
