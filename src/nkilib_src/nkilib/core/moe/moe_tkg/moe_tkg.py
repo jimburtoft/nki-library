@@ -37,6 +37,11 @@ from .all_expert_mx_impl import BF16_PER_INT32, _all_expert_moe_tkg_mx
 
 # MLP utils
 from .mlp_parameters import MLPExpertParameters, MLPParameters, get_T_from_hidden_input
+
+import os as _os
+
+# DEV (moe-hb-dev): force column-tiled gate/up for FP8 ROW at 32 <= T <= 128.
+_DEV_COLTILE_ROW = _os.environ.get("NKILIB_MOE_COLTILE", "0") == "1"
 from .moe_tkg_affinity_masking import mask_expert_affinities
 from .selective_expert_impl import _selective_expert_moe_tkg
 from .selective_expert_mx_impl import _selective_expert_moe_tkg_mxfp4
@@ -274,7 +279,7 @@ def moe_tkg(
     _use_gate_up_col_tiling = (
         is_all_expert
         and not is_mx_kernel
-        and quant_type in (QuantizationType.STATIC,)
+        and quant_type in ((QuantizationType.STATIC, QuantizationType.ROW) if _DEV_COLTILE_ROW else (QuantizationType.STATIC,))
         and 32 <= T_for_heuristic
         and T_for_heuristic <= 128
     )
