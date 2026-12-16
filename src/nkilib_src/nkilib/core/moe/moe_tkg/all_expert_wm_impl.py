@@ -146,43 +146,21 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
         dsrc = dn_w.select(dim=0, index=e).slice(dim=1, start=h_base, end=h_base + H_shard)    # [I, H_shard]
         nisa.dma_copy(dst=w_dn, src=dsrc.reshape_dim(dim=0, shape=(I1, H0)).permute((1, 0, 2)),
                       dge_mode=nisa.dge_mode.hwdge)
-        # Scales / biases: one row per expert from HBM ([1, C]); replicated over the T partitions
-        # on chip when used (_bcast_rows), not by stride-0 DMA (which reads the row T times).
-        r_gu = alloc((1, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"r_gu_s{slot}_e{e}")
-        nisa.dma_copy(dst=r_gu, src=gu_s.select(dim=0, index=e).reshape((1, GU)))
-        r_dn = alloc((1, H_shard), dtype=nl.float32, buffer=nl.sbuf, name=f"r_dn_s{slot}_e{e}")
-        nisa.dma_copy(dst=r_dn, src=dn_s.select(dim=0, index=e).reshape((1, dn_s.shape[-1]))
-                      .slice(dim=1, start=h_base, end=h_base + H_shard))
-        rb_gu = rb_dn = None
+        s_gu = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"s_gu_s{slot}_e{e}")
+        gs = gu_s.select(dim=0, index=e).reshape((1, GU))
+        nisa.dma_copy(dst=s_gu, src=gs.broadcast(dim=0, size=T))
+        s_dn = alloc((T, H_shard), dtype=nl.float32, buffer=nl.sbuf, name=f"s_dn_s{slot}_e{e}")
+        ds_ = dn_s.select(dim=0, index=e).reshape((1, dn_s.shape[-1])).slice(dim=1, start=h_base, end=h_base + H_shard)
+        nisa.dma_copy(dst=s_dn, src=ds_.broadcast(dim=0, size=T))
+        b_gu = b_dn = None
         if gu_b is not None:
-            rb_gu = alloc((1, GU), dtype=gu_b.dtype, buffer=nl.sbuf, name=f"rb_gu_s{slot}_e{e}")
-            nisa.dma_copy(dst=rb_gu, src=gu_b.select(dim=0, index=e).reshape((1, GU)))
+            b_gu = alloc((T, GU), dtype=gu_b.dtype, buffer=nl.sbuf, name=f"b_gu_s{slot}_e{e}")
+            nisa.dma_copy(dst=b_gu, src=gu_b.select(dim=0, index=e).reshape((1, GU)).broadcast(dim=0, size=T))
         if dn_b is not None:
-            rb_dn = alloc((1, H_shard), dtype=dn_b.dtype, buffer=nl.sbuf, name=f"rb_dn_s{slot}_e{e}")
-            nisa.dma_copy(dst=rb_dn, src=dn_b.select(dim=0, index=e).reshape((1, dn_b.shape[-1]))
-                          .slice(dim=1, start=h_base, end=h_base + H_shard))
-        return w_gu, w_dn, r_gu, r_dn, rb_gu, rb_dn
-
-    ones_row = alloc((1, T), dtype=nl.float32, buffer=nl.sbuf, name="wm_ones")
-    nisa.memset(dst=ones_row, value=1.0)
-
-    def _bcast_rows(e, tag, rows, C):
-        """[1, C] SBUF rows -> list of [T, C] fp32 SBUF tiles (ones [1, T] stationary, row moving)."""
-        outs = []
-        for r_i, row in enumerate(rows):
-            if row is None:
-                outs.append(None); continue
-            if row.dtype != nl.float32:
-                rf = alloc((1, C), dtype=nl.float32, buffer=nl.sbuf, name=f"bc_{tag}{r_i}_f_e{e}")
-                nisa.tensor_copy(dst=rf, src=row)
-                row = rf
-            dst = alloc((T, C), dtype=nl.float32, buffer=nl.sbuf, name=f"bc_{tag}{r_i}_e{e}")
-            for c in TiledRange(C, PSUM_FMAX):
-                ps = nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_bc_{tag}{r_i}_{c.index}")
-                nisa.nc_matmul(dst=ps[0:T, 0:c.size], stationary=ones_row, moving=row[:, nl.ds(c.start_offset, c.size)])
-                nisa.tensor_copy(dst=dst[:, nl.ds(c.start_offset, c.size)], src=ps[0:T, 0:c.size])
-            outs.append(dst)
-        return outs
+            b_dn = alloc((T, H_shard), dtype=dn_b.dtype, buffer=nl.sbuf, name=f"b_dn_s{slot}_e{e}")
+            nisa.dma_copy(dst=b_dn, src=dn_b.select(dim=0, index=e).reshape((1, dn_b.shape[-1]))
+                          .slice(dim=1, start=h_base, end=h_base + H_shard).broadcast(dim=0, size=T))
+        return w_gu, w_dn, s_gu, s_dn, b_gu, b_dn
 
     loaded = {}
     for e in range(min(NBUF, E)):
@@ -190,8 +168,7 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
 
     def _gate_up_partial(e, bufs):
         """Stage A: this core's partial gate/up [T, 2I] (H-half contraction, dequant, bias on core 0)."""
-        w_gu, w_dn, r_gu, r_dn, rb_gu, rb_dn = bufs
-        s_gu, b_gu = _bcast_rows(e, "gu", [r_gu, rb_gu if sid == 0 else None], GU)
+        w_gu, w_dn, s_gu, s_dn, b_gu, b_dn = bufs
         gu_sb = alloc((T, GU), dtype=nl.float32, buffer=nl.sbuf, name=f"gu_sb_e{e}")
         gu_chunks = list(TiledRange(GU, PSUM_FMAX))
         gu_ps = [nl.ndarray((H0, PSUM_FMAX), dtype=nl.float32, buffer=nl.psum, name=f"wm_e{e}_gu_ps_{c.index}")
@@ -215,8 +192,7 @@ def _all_expert_moe_tkg_wm(params: MLPParameters, output: nl.NkiTensor) -> nl.Nk
 
     def _finish(e, bufs, gu_sb, recv):
         """Stage B: cross-core add, SwiGLU, transpose, down projection, affinity-weighted accumulate."""
-        w_gu, w_dn, r_gu, r_dn, rb_gu, rb_dn = bufs
-        s_dn, b_dn = _bcast_rows(e, "dn", [r_dn, rb_dn], H_shard)
+        w_gu, w_dn, s_gu, s_dn, b_gu, b_dn = bufs
         if recv is not None:
             nisa.tensor_tensor(dst=gu_sb, data1=gu_sb, data2=recv, op=nl.add)
         gate = gu_sb[:, 0:I]
