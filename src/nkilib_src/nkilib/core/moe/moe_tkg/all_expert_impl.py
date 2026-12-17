@@ -50,7 +50,7 @@ import os as _os
 
 # Weights-moving all-expert path (all_expert_wm_impl): "off", "on", or "auto" (T >= _WM_MIN_T).
 _WM_MODE = _os.environ.get("NKILIB_MOE_WM", "off")
-_WM_MIN_T = int(_os.environ.get("NKILIB_MOE_WM_MIN_T", "32"))
+_WM_MIN_T = int(_os.environ.get("NKILIB_MOE_WM_MIN_T", "1"))
 
 # Gate/up weights may be passed gate/up-major as [E, 2, H, I] (detected by shape[1] == 2).
 SUPPORTS_GATE_UP_MAJOR = True
