@@ -140,6 +140,7 @@ def attention_block_tkg(
     fp8_packed: bool = False,
     k_scale: Optional[nl.NkiTensor] = None,
     v_scale: Optional[nl.NkiTensor] = None,
+    k_shift: Optional[nl.NkiTensor] = None,
     sbm: Optional[SbufManager] = None,
     skip_attention: bool = False,
     is_h_transposed_by_4: bool = False,
@@ -295,6 +296,11 @@ def attention_block_tkg(
         v_scale (Optional[nl.NkiTensor]): Scale for V quantization to FP8. Shape (PMAX, 1) or (1, 1) @ HBM.
             Must contain a single scalar value (replicated or scalar). When provided with k_scale,
             enables FP8 KV cache quantization. Supported dtypes: float32, float16, bfloat16.
+        k_shift (Optional[nl.NkiTensor]): [d_head, kv_heads] float32 @ HBM, per-channel post-RoPE K
+            offset, FP8 KV only. The kernel stores and attends (K - k_shift) * k_scale. Every key of a
+            sequence must carry the same offset (prefill writers included): q . k_shift is then the
+            same for every key of a query, so softmax is unchanged. Use it to take a large constant
+            component (e.g. a K projection bias) out of the FP8 range. None = off.
 
         update_cache (bool): Update KV cache with new tokens
         kv_cache_update_idx (Optional[nl.NkiTensor]): Cache write positions (uint32_max = skip).
@@ -685,6 +691,7 @@ def attention_block_tkg(
         kv_quant_dtype=kv_quant_dtype,
         k_scale=k_scale,
         v_scale=v_scale,
+        k_shift=k_shift,
         io_dtype=X.dtype,
         sbm=sbm,
     )
@@ -1797,6 +1804,7 @@ def _QKV_processing(
     v_scale: Optional[nl.NkiTensor],
     io_dtype,
     sbm: SbufManager,
+    k_shift: Optional[nl.NkiTensor] = None,
 ) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
     """
     Unified Q/K/V processing with tiling. For each tile:
@@ -2007,7 +2015,10 @@ def _QKV_processing(
 
     # Quantize K to FP8 for attention when kv_quant=True
     if kv_quant:
-        K_sb = _quantize_to_fp8(K_sb, k_scale, sbm, kv_quant_dtype)
+        if k_shift != None:
+            K_sb = _quantize_k_shifted_to_fp8(K_sb, k_scale, k_shift, B, kv_heads, S_tkg, sbm, kv_quant_dtype)
+        else:
+            K_sb = _quantize_to_fp8(K_sb, k_scale, sbm, kv_quant_dtype)
 
     # For small batch (single tile), keep V in SBUF for KV cache update.
     V_sb = V_tile_sb if kv_heads == 1 and n_bxs_tiles == 1 else None
@@ -2041,6 +2052,7 @@ def _QKV_processing_d_major_b1(
     v_scale: Optional[nl.NkiTensor],
     io_dtype,
     sbm: SbufManager,
+    k_shift: Optional[nl.NkiTensor] = None,
 ) -> Tuple[nl.NkiTensor, nl.NkiTensor, nl.NkiTensor, Optional[nl.NkiTensor]]:
     """
     Q/K/V processing for B*S_tkg == 1 when QKV is d-major: QKV is [d_head, q_heads + 2*kv_heads]
@@ -2914,6 +2926,57 @@ def _quantize_to_fp8(tensor, scale, sbm, dtype):
     nisa.tensor_scalar(tensor_fp8, tensor_scaled, nl.minimum, fp8_max, op1=nl.maximum, operand1=fp8_min)
 
     return tensor_fp8
+
+
+def _quantize_k_shifted_to_fp8(K_sb, scale, k_shift, B, kv_heads, S_tkg, sbm, dtype):
+    """
+    Quantize K to FP8 after removing a per-channel offset: cast_to_fp8(clip((K - k_shift[:, h]) * scale)).
+
+    Args:
+        K_sb: [d_head, B * kv_heads * S_tkg] @ SBUF, columns ordered (b, h, s), bf16 or f32
+        scale: single scalar K scale @ HBM, (PMAX, 1) or (1, 1)
+        k_shift: [d_head, kv_heads] float32 @ HBM
+        B, kv_heads, S_tkg: column layout of K_sb
+        sbm: SbufManager for allocations
+        dtype: FP8 dtype
+
+    Returns:
+        FP8 tensor in SBUF, same shape as K_sb
+    """
+    kernel_assert(K_sb.buffer == nl.sbuf, "quantize_k_shifted_to_fp8 requires K in SBUF")
+    d_head = K_sb.shape[0]
+    kernel_assert(
+        tuple(k_shift.shape) == (d_head, kv_heads),
+        f"k_shift must be [d_head, kv_heads] = ({d_head}, {kv_heads}), got {k_shift.shape}",
+    )
+    fp8_max = get_max_positive_value_for_dtype(dtype)
+    scale_sb = nl.ndarray(shape=(d_head, 1), dtype=nl.float32, buffer=nl.sbuf)
+    if scale.shape == (nl.tile_size.pmax, 1):
+        nisa.dma_copy(dst=scale_sb, src=scale[0:d_head, :])
+    else:
+        kernel_assert(scale.shape == (1, 1), f"scale must be (pmax, 1) or (1, 1), got {scale.shape}")
+        nisa.dma_copy(dst=scale_sb, src=scale.broadcast(dim=0, size=d_head))
+    shift_sb = nl.ndarray(shape=(d_head, kv_heads), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=shift_sb, src=k_shift)
+
+    k_scaled = sbm.alloc_stack(K_sb.shape, dtype=nl.float32, buffer=nl.sbuf)
+    if kv_heads == 1:
+        nisa.tensor_scalar(k_scaled, K_sb, nl.subtract, shift_sb[:, 0:1], op1=nl.multiply, operand1=scale_sb)
+    else:
+        for b in range(B):
+            for h in range(kv_heads):
+                col = (b * kv_heads + h) * S_tkg
+                nisa.tensor_scalar(
+                    k_scaled[:, nl.ds(col, S_tkg)],
+                    K_sb[:, nl.ds(col, S_tkg)],
+                    nl.subtract,
+                    shift_sb[:, h : h + 1],
+                    op1=nl.multiply,
+                    operand1=scale_sb,
+                )
+    k_fp8 = sbm.alloc_stack(K_sb.shape, dtype=dtype, buffer=nl.sbuf)
+    nisa.tensor_scalar(k_fp8, k_scaled, nl.minimum, fp8_max, op1=nl.maximum, operand1=-fp8_max)
+    return k_fp8
 
 
 def _transpose_sbuf(src, dst):
