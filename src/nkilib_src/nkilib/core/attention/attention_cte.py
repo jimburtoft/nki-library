@@ -1289,6 +1289,14 @@ def _attention_cte_impl(
 
     # Setup static mask for interleaved KV (round-robin block distribution across ranks)
     if ac.kvp_group_size > 0:
+        # The all-visible check and the internal k_threshold_sb below span one flash-attention
+        # section of keys, so interleaved KV supports a K range of one section only.
+        kernel_assert(
+            atp.num_sections == 1,
+            f"Interleaved KV-parallel attention supports one flash-attention section, got {atp.num_sections} for "
+            f"{(atp.seqlen_k_prior_padded or 0) + atp.seqlen_k_active_updated} keys: at head_dim {ac.d} the K "
+            f"length must be <= {_FLASH_ATTENTION_THRESHOLD // atp.num_d_tiles}",
+        )
         stride = ac.kvp_group_size * ac.block_size
         num_blocks_in_section = atp.num_k_tiles_per_section * _K_TILE_SZ // ac.block_size
         max_k_threshold = (num_blocks_in_section - 1) * stride + ac.block_size - 1 if num_blocks_in_section > 0 else 0
@@ -1408,7 +1416,16 @@ def _attention_cte_impl(
 
         # Allocate the internal buffers
         allocator.set_current_address(sbuf_addr_outer)
-        _allocate_attention_buffers(allocator, ac, atp, bufs, sink, k_cache_sbuf, v_cache_sbuf)
+        # SBUF-resident K/V (k_cache_sbuf) holds every section's tiles, while QK and PV pick K/V
+        # tiles by their index within the section, so give each section its own slice. The SBUF
+        # prefix-caching path (k_prior_sbuf) indexes by key position instead and keeps the full lists.
+        k_section_sbuf, v_section_sbuf = k_cache_sbuf, v_cache_sbuf
+        if atp.num_sections > 1 and k_cache_sbuf and not k_prior_sbuf:
+            k_tiles = atp.num_k_tiles_per_section
+            v_tiles = atp.num_v_tiles_per_section
+            k_section_sbuf = k_cache_sbuf[section_idx * k_tiles : (section_idx + 1) * k_tiles]
+            v_section_sbuf = v_cache_sbuf[section_idx * v_tiles : (section_idx + 1) * v_tiles]
+        _allocate_attention_buffers(allocator, ac, atp, bufs, sink, k_section_sbuf, v_section_sbuf)
         sbuf_addr = allocator.get_current_address()
 
         # Store HBM position bias reference in bufs for use by _qk_and_max_large_tile_impl
